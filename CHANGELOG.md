@@ -42,6 +42,16 @@ project follows [Semantic Versioning](https://semver.org/).
   as an image. Screenshots get their own larger capture limit
   (32 MiB), and binary `exec-out` output in general now raises when it
   exceeds its limit instead of silently returning partial data.
+- Over-limit output is no longer returned as success through the text
+  and binary paths. The streaming cap already flagged the stream that
+  overflowed, but `_run_text` ignored the flags and `exec_out` checked
+  only stdout — so a command whose stderr overflowed (including one
+  that also exited non-zero behind the cap) came back with partial
+  output as if it had succeeded, and an `exec-out` capture could
+  return partial binary when only its stderr had flooded. Both paths
+  now raise a clear error naming the stream that overflowed and the
+  limit, whichever stream it was. Normal commands and screenshots are
+  byte-for-byte unchanged.
 
 ## [0.1.0] - 2026-12-05
 
