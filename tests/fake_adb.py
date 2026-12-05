@@ -8,6 +8,17 @@ Behaviour is controlled with the FAKE_ADB_MODE environment variable:
 * empty    no devices at all
 * sleep    every command sleeps (for timeout tests)
 * fail     device commands exit 1 with an error on stderr
+* truncpng screencap returns a PNG cut in half
+* noiend   screencap returns a PNG whose IEND chunk is missing
+* bigpng   screencap returns a valid but largish PNG (for cap tests)
+* spam     shell commands flood stdout with 8 MiB and exit 0
+* spamerr  shell commands flood stderr with 8 MiB and exit 3
+
+Setting FAKE_ADB_STATE to a directory makes `uiautomator dump`,
+`cat` and `rm` operate on a tiny fake device filesystem rooted there
+(keyed by file basename), so tests can observe which remote files a
+call creates and removes. FAKE_ADB_RM_FAIL=1 makes `rm` fail;
+FAKE_ADB_CAT_FAIL=1 makes `cat` fail.
 """
 
 import base64
@@ -91,9 +102,32 @@ def main(argv: list[str]) -> int:
     if args[:1] == ["exec-out"]:
         rest = args[1:]
         if rest[:1] == ["screencap"]:
+            if mode == "truncpng":
+                sys.stdout.buffer.write(PNG_1X1[: len(PNG_1X1) // 2])
+                return 0
+            if mode == "noiend":
+                sys.stdout.buffer.write(PNG_1X1[:-12])  # drop the IEND chunk
+                return 0
+            if mode == "bigpng":
+                iend = b"\x00\x00\x00\x00IEND\xaeB\x60\x82"
+                sys.stdout.buffer.write(PNG_1X1[:-12] + b"\x00" * 8192 + iend)
+                return 0
             sys.stdout.buffer.write(PNG_1X1)
             return 0
         if rest[:1] == ["cat"]:
+            state = os.environ.get("FAKE_ADB_STATE")
+            if state:
+                if os.environ.get("FAKE_ADB_CAT_FAIL"):
+                    sys.stderr.write("cat: No such file or directory\n")
+                    return 1
+                path = os.path.join(state, os.path.basename(rest[1]))
+                try:
+                    with open(path, "rb") as fh:
+                        sys.stdout.buffer.write(fh.read())
+                except FileNotFoundError:
+                    sys.stderr.write("cat: No such file or directory\n")
+                    return 1
+                return 0
             sys.stdout.write(UI_XML)
             return 0
         return 0
@@ -116,6 +150,19 @@ def main(argv: list[str]) -> int:
 
     if args[:1] == ["shell"]:
         rest = args[1:]
+        if mode == "spam":
+            chunk = b"x" * 65536
+            for _ in range(8 * 1024 * 1024 // len(chunk)):
+                sys.stdout.buffer.write(chunk)
+            sys.stdout.buffer.flush()
+            return 0
+        if mode == "spamerr":
+            print("some stdout", flush=True)
+            chunk = b"e" * 65536
+            for _ in range(8 * 1024 * 1024 // len(chunk)):
+                sys.stderr.buffer.write(chunk)
+            sys.stderr.buffer.flush()
+            return 3
         if rest[:1] == ["getprop"]:
             if len(rest) == 1:
                 sys.stdout.write(GETPROP_ALL)
@@ -131,9 +178,26 @@ def main(argv: list[str]) -> int:
                 print(f"package:{p}")
             return 0
         if rest[:2] == ["uiautomator", "dump"]:
+            state = os.environ.get("FAKE_ADB_STATE")
+            if state:
+                path = os.path.join(state, os.path.basename(rest[2]))
+                with open(path, "w", encoding="utf-8") as fh:
+                    fh.write(UI_XML)
+                    fh.write(f"\n<!-- dumped to {rest[2]} -->\n")
             print(f"UI hierchary dumped to: {rest[2]}")
             return 0
-        if rest[:1] in (["input"], ["monkey"], ["rm"]):
+        if rest[:1] == ["rm"]:
+            if os.environ.get("FAKE_ADB_RM_FAIL"):
+                sys.stderr.write("rm: permission denied\n")
+                return 1
+            state = os.environ.get("FAKE_ADB_STATE")
+            if state:
+                try:
+                    os.unlink(os.path.join(state, os.path.basename(rest[-1])))
+                except FileNotFoundError:
+                    pass
+            return 0
+        if rest[:1] in (["input"], ["monkey"]):
             return 0
         if rest[:1] == ["df"]:
             print("Filesystem       1K-blocks     Used Available Use% Mounted on")
