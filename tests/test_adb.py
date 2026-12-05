@@ -1,3 +1,4 @@
+import os
 import re
 import threading
 
@@ -7,6 +8,7 @@ from android_mcp.adb import (
     MAX_OUTPUT_BYTES,
     AdbClient,
     AdbError,
+    _overflowed_streams,
     escape_input_text,
     input_text_arguments,
     parse_devices,
@@ -324,3 +326,91 @@ def test_screenshot_oversized_capture_rejected(monkeypatch, fake_adb):
     client = AdbClient(adb_path=fake_adb)
     with pytest.raises(AdbError, match="more than 1024 bytes"):
         client.screenshot_png()
+
+
+def test_shell_stdout_over_cap_raises_instead_of_partial_text(
+    monkeypatch, fake_adb
+):
+    monkeypatch.setenv("FAKE_ADB_MODE", "spam")
+    client = AdbClient(adb_path=fake_adb)
+    with pytest.raises(AdbError, match="more than .* bytes on stdout"):
+        client.shell(None, ["getprop"])
+
+
+def test_shell_stderr_over_cap_raises_instead_of_partial_text(
+    monkeypatch, fake_adb
+):
+    monkeypatch.setenv("FAKE_ADB_MODE", "spamerr")
+    client = AdbClient(adb_path=fake_adb)
+    with pytest.raises(AdbError, match="more than .* bytes on stderr"):
+        client.shell(None, ["getprop"])
+
+
+def test_shell_both_streams_over_cap_raises(monkeypatch, fake_adb):
+    # Both streams flood at once. Whichever trips the cap first stops
+    # the process, so the error may name one stream or both — but it
+    # must raise, and draining both pipes must not deadlock.
+    monkeypatch.setenv("FAKE_ADB_MODE", "spamboth")
+    client = AdbClient(adb_path=fake_adb)
+    with pytest.raises(AdbError, match="more than .* bytes on (stdout|stderr)"):
+        client.shell(None, ["getprop"])
+
+
+def test_overflowed_streams_names_both_when_both_flags_set():
+    class FakeProc:
+        stdout_truncated = True
+        stderr_truncated = True
+
+    assert _overflowed_streams(FakeProc()) == "stdout and stderr"
+    FakeProc.stderr_truncated = False
+    assert _overflowed_streams(FakeProc()) == "stdout"
+    FakeProc.stdout_truncated = False
+    FakeProc.stderr_truncated = True
+    assert _overflowed_streams(FakeProc()) == "stderr"
+
+
+def test_exec_out_stderr_over_cap_raises_instead_of_partial_binary(
+    monkeypatch, fake_adb
+):
+    # The fake returns a small valid screencap on stdout but floods
+    # stderr past the shared cap; the capture must not come back.
+    monkeypatch.setenv("FAKE_ADB_MODE", "spamerr")
+    client = AdbClient(adb_path=fake_adb)
+    with pytest.raises(AdbError, match="more than .* bytes on stderr"):
+        client.exec_out(None, ["screencap", "-p"])
+
+
+def test_normal_output_and_screenshot_unchanged_by_truncation_checks(client):
+    assert client.getprop(None, "ro.product.model") == "Pixel 8"
+    data = client.screenshot_png()
+    assert data.startswith(b"\x89PNG\r\n\x1a\n")
+    assert data.endswith(b"\x00\x00\x00\x00IEND\xaeB\x60\x82")
+
+
+def _fake_adb_processes(fake_adb: str) -> list[int]:
+    """Pids whose command line mentions the fake adb script."""
+    pids = []
+    proc_root = "/proc"
+    if not os.path.isdir(proc_root):
+        return pids
+    for name in os.listdir(proc_root):
+        if not name.isdigit():
+            continue
+        try:
+            with open(os.path.join(proc_root, name, "cmdline"), "rb") as fh:
+                cmdline = fh.read().decode("utf-8", "replace")
+        except OSError:
+            continue
+        if fake_adb in cmdline:
+            pids.append(int(name))
+    return pids
+
+
+def test_over_cap_kill_leaves_no_child_process(monkeypatch, fake_adb):
+    if not os.path.isdir("/proc"):
+        pytest.skip("needs /proc to look for leftover processes")
+    monkeypatch.setenv("FAKE_ADB_MODE", "spam")
+    client = AdbClient(adb_path=fake_adb)
+    with pytest.raises(AdbError, match="on stdout"):
+        client.shell(None, ["getprop"])
+    assert _fake_adb_processes(fake_adb) == []
