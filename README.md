@@ -2,6 +2,8 @@
 
 [![CI](https://github.com/Draklyfg/android-mcp/actions/workflows/ci.yml/badge.svg)](https://github.com/Draklyfg/android-mcp/actions/workflows/ci.yml)
 
+**English** | [简体中文](README.zh-CN.md)
+
 An [MCP](https://modelcontextprotocol.io) (Model Context Protocol) server
 that lets an AI client operate Android devices over ADB — list devices,
 inspect the screen, read the UI hierarchy, tap and swipe, type text, manage
