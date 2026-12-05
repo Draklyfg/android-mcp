@@ -94,6 +94,17 @@ def parse_devices(output: str) -> list[Device]:
     return devices
 
 
+def _overflowed_streams(proc: subprocess.CompletedProcess) -> str:
+    """Name the streams a capped run overflowed: "stdout", "stderr",
+    or "stdout and stderr"."""
+    streams = []
+    if proc.stdout_truncated:
+        streams.append("stdout")
+    if proc.stderr_truncated:
+        streams.append("stderr")
+    return " and ".join(streams)
+
+
 class AdbClient:
     """Thin client for one adb binary."""
 
@@ -117,8 +128,10 @@ class AdbClient:
         ``stderr_truncated`` flags: a flag is set when that stream
         produced more than ``max_output_bytes`` and the process was
         stopped early. In that case the exit status is meaningless and
-        ``check`` does not raise — callers that cannot use partial data
-        (binary captures) check the flag themselves.
+        ``check`` does not raise; the public wrappers (:meth:`_run_text`
+        and :meth:`exec_out`) refuse partial output by raising on
+        either flag, so only direct callers of this method ever see
+        the flags.
         """
         cmd = [self.adb_path, *args]
         effective_timeout = self.timeout if timeout is None else timeout
@@ -204,6 +217,13 @@ class AdbClient:
 
     def _run_text(self, args: list[str], timeout: float | None = None) -> str:
         proc = self._run(args, timeout=timeout)
+        if proc.stdout_truncated or proc.stderr_truncated:
+            raise AdbError(
+                f"adb {' '.join(args)} produced more than "
+                f"{MAX_OUTPUT_BYTES} bytes on "
+                f"{_overflowed_streams(proc)} and was stopped; "
+                "refusing to use the partial output"
+            )
         return proc.stdout.decode("utf-8", "replace")
 
     # -- device discovery --------------------------------------------------
@@ -247,18 +267,22 @@ class AdbClient:
     ) -> bytes:
         """Run ``adb exec-out`` and return its stdout as bytes.
 
-        Binary data is useless when partial, so unlike text commands an
-        over-cap capture raises instead of returning truncated bytes.
+        Binary data is useless when partial, so an over-cap capture
+        raises instead of returning truncated bytes. The check covers
+        *both* streams: a flood on stderr overflowed the same shared
+        cap and stopped the process just as surely, so it must not
+        hand back a partial capture either.
         """
         _, prefix = self._device_args(serial)
         limit = MAX_OUTPUT_BYTES if max_output_bytes is None else max_output_bytes
         proc = self._run(
             [*prefix, "exec-out", *args], timeout=timeout, max_output_bytes=limit
         )
-        if proc.stdout_truncated:
+        if proc.stdout_truncated or proc.stderr_truncated:
             raise AdbError(
-                f"adb exec-out {' '.join(args)} produced more than {limit} bytes "
-                "and was stopped; refusing to use the partial output"
+                f"adb exec-out {' '.join(args)} produced more than {limit} "
+                f"bytes on {_overflowed_streams(proc)} and was stopped; "
+                "refusing to use the partial output"
             )
         return proc.stdout
 
