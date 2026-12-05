@@ -66,7 +66,7 @@ client that launches servers as subprocesses):
 | `tap` | Tap at pixel coordinates. |
 | `swipe` | Swipe between two points with a duration. |
 | `press_key` | Key by name (`HOME`, `BACK`, `ENTER`, `POWER`, `DPAD_UP`, ...) or numeric keycode. |
-| `input_text` | Type text into the focused field (no newlines). |
+| `input_text` | Type text into the focused field, exactly as given (percent signs included). Control characters such as newlines and tabs are not supported. |
 | `launch_app` | Launch an app by package name. |
 | `list_packages` | Installed packages, optionally third-party only. |
 | `install_apk` | Install a local APK (`adb install -r`). |
@@ -85,10 +85,20 @@ so commands are never ambiguous.
   and arguments are constrained per command.
 - Package names for launch/uninstall are validated against the standard
   package-name grammar.
-- Text input escapes spaces and shell metacharacters for
-  `adb shell input text`.
-- All adb calls have timeouts (30 s default, longer for installs) and
-  captured output is capped at 4 MiB.
+- Text input is typed literally: spaces go through the Android `%s`
+  encoding, percent signs are passed through as-is (AOSP does not treat
+  `%%` as an escape), and a literal `%s` in the text is split across
+  two `input text` calls so it is not mistaken for a space. Control
+  characters (newlines, tabs) are rejected because `input text` has no
+  encoding for them.
+- All adb calls have timeouts (30 s default, longer for installs).
+  Output is capped while it streams in — 4 MiB for ordinary commands,
+  32 MiB for screenshots — and the process is stopped as soon as a
+  stream passes its cap, so a runaway command cannot fill memory.
+- Screenshots are checked for completeness (PNG signature plus the
+  final IEND chunk); a truncated capture is an error, not an image.
+- UI dumps use a unique temporary file per call on the device, so
+  concurrent dumps cannot overwrite or delete each other's output.
 
 ## Development
 
