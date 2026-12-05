@@ -12,7 +12,11 @@ Behaviour is controlled with the FAKE_ADB_MODE environment variable:
 * noiend   screencap returns a PNG whose IEND chunk is missing
 * bigpng   screencap returns a valid but largish PNG (for cap tests)
 * spam     shell commands flood stdout with 8 MiB and exit 0
-* spamerr  shell commands flood stderr with 8 MiB and exit 3
+* spamerr  shell commands flood stderr with 8 MiB and exit 3;
+           exec-out floods stderr with 8 MiB while returning a
+           small valid stdout payload, and exits 0
+* spamboth shell commands flood stdout and stderr with 8 MiB each
+           and exit 0
 
 Setting FAKE_ADB_STATE to a directory makes `uiautomator dump`,
 `cat` and `rm` operate on a tiny fake device filesystem rooted there
@@ -24,6 +28,7 @@ FAKE_ADB_CAT_FAIL=1 makes `cat` fail.
 import base64
 import os
 import sys
+import threading
 import time
 
 PNG_1X1 = base64.b64decode(
@@ -65,6 +70,32 @@ PACKAGES = ["com.android.settings", "com.android.chrome", "com.example.app"]
 THIRD_PARTY = ["com.example.app"]
 
 
+def flood(stream, total: int, fill: bytes) -> threading.Thread:
+    """Write ``total`` bytes to ``stream`` from a helper thread.
+
+    Writing from a thread (and swallowing BrokenPipeError) keeps the
+    fake alive when the reader stops the process or closes the pipe
+    early: the flood's job is to exercise the client's cap, not to
+    depend on the fake's pipe luck.
+    """
+    chunk = fill * 65536
+
+    def write() -> None:
+        remaining = total
+        try:
+            while remaining > 0:
+                n = min(len(chunk), remaining)
+                stream.buffer.write(chunk[:n])
+                stream.buffer.flush()
+                remaining -= n
+        except (BrokenPipeError, OSError, ValueError):
+            pass
+
+    thread = threading.Thread(target=write, daemon=True)
+    thread.start()
+    return thread
+
+
 def devices_output(mode: str) -> str:
     header = "List of devices attached\n"
     if mode == "empty":
@@ -101,6 +132,15 @@ def main(argv: list[str]) -> int:
 
     if args[:1] == ["exec-out"]:
         rest = args[1:]
+        if mode == "spamerr":
+            # Flood stderr while stdout carries a small valid payload:
+            # the shared cap must trip on the stderr flood alone.
+            err_thread = flood(sys.stderr, 8 * 1024 * 1024, b"e")
+            if rest[:1] == ["screencap"]:
+                sys.stdout.buffer.write(PNG_1X1)
+                sys.stdout.buffer.flush()
+            err_thread.join()
+            return 0
         if rest[:1] == ["screencap"]:
             if mode == "truncpng":
                 sys.stdout.buffer.write(PNG_1X1[: len(PNG_1X1) // 2])
@@ -151,18 +191,18 @@ def main(argv: list[str]) -> int:
     if args[:1] == ["shell"]:
         rest = args[1:]
         if mode == "spam":
-            chunk = b"x" * 65536
-            for _ in range(8 * 1024 * 1024 // len(chunk)):
-                sys.stdout.buffer.write(chunk)
-            sys.stdout.buffer.flush()
+            flood(sys.stdout, 8 * 1024 * 1024, b"x").join()
             return 0
         if mode == "spamerr":
             print("some stdout", flush=True)
-            chunk = b"e" * 65536
-            for _ in range(8 * 1024 * 1024 // len(chunk)):
-                sys.stderr.buffer.write(chunk)
-            sys.stderr.buffer.flush()
+            flood(sys.stderr, 8 * 1024 * 1024, b"e").join()
             return 3
+        if mode == "spamboth":
+            out_thread = flood(sys.stdout, 8 * 1024 * 1024, b"x")
+            err_thread = flood(sys.stderr, 8 * 1024 * 1024, b"e")
+            out_thread.join()
+            err_thread.join()
+            return 0
         if rest[:1] == ["getprop"]:
             if len(rest) == 1:
                 sys.stdout.write(GETPROP_ALL)
