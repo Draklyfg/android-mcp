@@ -149,7 +149,9 @@ def press_key(key: str, serial: str | None = None) -> str:
 
 @mcp.tool()
 def input_text(text: str, serial: str | None = None) -> str:
-    """Type text into the focused field. Newlines are not supported."""
+    """Type text into the focused field, exactly as given (including
+    percent signs). Control characters such as newlines and tabs are
+    not supported by the Android `input text` command."""
     try:
         get_client().input_text(serial, text)
     except AdbError as exc:
