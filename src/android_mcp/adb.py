@@ -4,7 +4,10 @@ Every call goes through :meth:`AdbClient._run`, which:
 
 * invokes adb with an argument list (never a shell string),
 * enforces a timeout,
-* caps captured output, and
+* caps captured output *while it is being read* — both pipes are drained
+  by reader threads, and the process is stopped as soon as a stream
+  exceeds its byte limit, so a runaway command cannot exhaust memory
+  before the cap applies, and
 * converts failures into :class:`AdbError` with a readable message.
 
 Device selection is explicit: when more than one usable device is attached
@@ -13,14 +16,24 @@ the caller must pass a serial, otherwise commands would be ambiguous.
 
 from __future__ import annotations
 
+import itertools
 import os
 import re
+import secrets
 import subprocess
+import threading
+import time
 from dataclasses import dataclass, field
 
 DEFAULT_TIMEOUT = 30.0
 LONG_TIMEOUT = 180.0
 MAX_OUTPUT_BYTES = 4 * 1024 * 1024
+# Screenshots are binary captures that legitimately exceed the text cap;
+# they get a larger, still hard, limit of their own.
+MAX_SCREENSHOT_BYTES = 32 * 1024 * 1024
+
+_PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_PNG_IEND_CHUNK = b"\x00\x00\x00\x00IEND\xaeB\x60\x82"
 
 
 class AdbError(RuntimeError):
@@ -87,6 +100,7 @@ class AdbClient:
     def __init__(self, adb_path: str | None = None, timeout: float = DEFAULT_TIMEOUT):
         self.adb_path = adb_path or os.environ.get("ADB_PATH") or "adb"
         self.timeout = timeout
+        self._dump_counter = itertools.count()
 
     # -- low level ---------------------------------------------------------
 
@@ -95,13 +109,22 @@ class AdbClient:
         args: list[str],
         timeout: float | None = None,
         check: bool = True,
+        max_output_bytes: int = MAX_OUTPUT_BYTES,
     ) -> subprocess.CompletedProcess:
+        """Run adb, streaming both pipes through a hard byte cap.
+
+        The returned process carries ``stdout_truncated`` /
+        ``stderr_truncated`` flags: a flag is set when that stream
+        produced more than ``max_output_bytes`` and the process was
+        stopped early. In that case the exit status is meaningless and
+        ``check`` does not raise — callers that cannot use partial data
+        (binary captures) check the flag themselves.
+        """
         cmd = [self.adb_path, *args]
+        effective_timeout = self.timeout if timeout is None else timeout
         try:
-            proc = subprocess.run(
-                cmd,
-                capture_output=True,
-                timeout=timeout if timeout is not None else self.timeout,
+            proc = subprocess.Popen(
+                cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE
             )
         except FileNotFoundError:
             raise AdbError(
@@ -109,20 +132,75 @@ class AdbClient:
                 "Install Android platform-tools and make sure adb is on PATH, "
                 "or set the ADB_PATH environment variable."
             ) from None
+
+        buffers = {"stdout": bytearray(), "stderr": bytearray()}
+        flags = {"stdout_truncated": False, "stderr_truncated": False}
+        stopped_for_cap = threading.Event()
+
+        def reader(stream, name: str) -> None:
+            buf = buffers[name]
+            key = f"{name}_truncated"
+            try:
+                while True:
+                    chunk = stream.read(65536)
+                    if not chunk:
+                        break
+                    room = max_output_bytes - len(buf)
+                    if room > 0:
+                        buf += chunk[:room]
+                    if len(chunk) > room and not flags[key]:
+                        flags[key] = True
+                        stopped_for_cap.set()
+                        try:
+                            proc.kill()
+                        except OSError:
+                            pass
+                    # Keep draining (discarding) until EOF so the child
+                    # can never deadlock on a full pipe.
+            except (OSError, ValueError):
+                pass
+            finally:
+                try:
+                    stream.close()
+                except Exception:
+                    pass
+
+        threads = [
+            threading.Thread(target=reader, args=(proc.stdout, "stdout"), daemon=True),
+            threading.Thread(target=reader, args=(proc.stderr, "stderr"), daemon=True),
+        ]
+        for thread in threads:
+            thread.start()
+        try:
+            returncode = proc.wait(timeout=effective_timeout)
         except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
             raise AdbError(
-                f"adb command timed out after {timeout or self.timeout:.0f}s: "
+                f"adb command timed out after {effective_timeout:.0f}s: "
                 + " ".join(args)
             ) from None
-        if len(proc.stdout) > MAX_OUTPUT_BYTES:
-            proc.stdout = proc.stdout[:MAX_OUTPUT_BYTES]
-        if check and proc.returncode != 0:
-            stderr = proc.stderr.decode("utf-8", "replace").strip()
+        # The process has exited; the pipes reach EOF immediately after.
+        # Give the readers a short grace period to finish draining.
+        deadline = time.monotonic() + 5.0
+        for thread in threads:
+            thread.join(timeout=max(0.0, deadline - time.monotonic()))
+
+        result = subprocess.CompletedProcess(
+            cmd, returncode, bytes(buffers["stdout"]), bytes(buffers["stderr"])
+        )
+        result.stdout_truncated = flags["stdout_truncated"]
+        result.stderr_truncated = flags["stderr_truncated"]
+        if check and returncode != 0 and not stopped_for_cap.is_set():
+            stderr = result.stderr.decode("utf-8", "replace").strip()
             raise AdbError(
-                f"adb {' '.join(args)} failed (exit {proc.returncode})"
+                f"adb {' '.join(args)} failed (exit {returncode})"
                 + (f": {stderr}" if stderr else "")
             )
-        return proc
+        return result
 
     def _run_text(self, args: list[str], timeout: float | None = None) -> str:
         proc = self._run(args, timeout=timeout)
@@ -160,9 +238,29 @@ class AdbClient:
         _, prefix = self._device_args(serial)
         return self._run_text([*prefix, "shell", *args], timeout=timeout)
 
-    def exec_out(self, serial: str | None, args: list[str], timeout: float | None = None) -> bytes:
+    def exec_out(
+        self,
+        serial: str | None,
+        args: list[str],
+        timeout: float | None = None,
+        max_output_bytes: int | None = None,
+    ) -> bytes:
+        """Run ``adb exec-out`` and return its stdout as bytes.
+
+        Binary data is useless when partial, so unlike text commands an
+        over-cap capture raises instead of returning truncated bytes.
+        """
         _, prefix = self._device_args(serial)
-        return self._run([*prefix, "exec-out", *args], timeout=timeout).stdout
+        limit = MAX_OUTPUT_BYTES if max_output_bytes is None else max_output_bytes
+        proc = self._run(
+            [*prefix, "exec-out", *args], timeout=timeout, max_output_bytes=limit
+        )
+        if proc.stdout_truncated:
+            raise AdbError(
+                f"adb exec-out {' '.join(args)} produced more than {limit} bytes "
+                "and was stopped; refusing to use the partial output"
+            )
+        return proc.stdout
 
     def getprop(self, serial: str | None, name: str | None = None) -> str:
         args = ["getprop"] + ([name] if name else [])
@@ -199,18 +297,35 @@ class AdbClient:
     # -- screen / UI ---------------------------------------------------------
 
     def screenshot_png(self, serial: str | None = None) -> bytes:
-        data = self.exec_out(serial, ["screencap", "-p"], timeout=60.0)
-        if not data.startswith(b"\x89PNG"):
+        data = self.exec_out(
+            serial,
+            ["screencap", "-p"],
+            timeout=60.0,
+            max_output_bytes=MAX_SCREENSHOT_BYTES,
+        )
+        if not data.startswith(_PNG_SIGNATURE):
             raise AdbError("screencap did not return PNG data")
+        if not data.endswith(_PNG_IEND_CHUNK):
+            raise AdbError(
+                "screencap returned an incomplete PNG (the final IEND chunk "
+                "is missing); the capture was truncated"
+            )
         return data
 
     def dump_ui_xml(self, serial: str | None = None) -> str:
         resolved, _ = self._device_args(serial)
-        remote = "/sdcard/window_dump.xml"
-        self.shell(resolved, ["uiautomator", "dump", remote])
+        # A unique remote file per call: concurrent dumps must never
+        # overwrite or delete each other's output.
+        unique = (
+            f"{os.getpid()}-{next(self._dump_counter)}-{secrets.token_hex(6)}"
+        )
+        remote = f"/sdcard/window_dump_{unique}.xml"
         try:
+            self.shell(resolved, ["uiautomator", "dump", remote])
             return self.exec_out(resolved, ["cat", remote]).decode("utf-8", "replace")
         finally:
+            # Clean up only this call's own file. A cleanup failure must
+            # never mask the dump result (or its error), so it is ignored.
             try:
                 self.shell(resolved, ["rm", "-f", remote])
             except AdbError:
@@ -235,7 +350,8 @@ class AdbClient:
         self.shell(serial, ["input", "keyevent", str(int(keycode))])
 
     def input_text(self, serial: str | None, text: str) -> None:
-        self.shell(serial, ["input", "text", escape_input_text(text)])
+        for arg in input_text_arguments(text):
+            self.shell(serial, ["input", "text", arg])
 
     # -- apps ------------------------------------------------------------------
 
@@ -293,22 +409,73 @@ def validate_package_name(package: str) -> None:
 
 
 _SHELL_SPECIALS = '\\"$`!&;|<>()\''
-def escape_input_text(text: str) -> str:
-    """Escape text for `adb shell input text`.
 
-    Spaces become %s (the input command's encoding); shell metacharacters
-    are backslash-escaped because the device shell re-parses the arguments.
+
+def _validate_input_text(text: str) -> None:
+    for ch in text:
+        if ord(ch) < 0x20 or ord(ch) == 0x7F:
+            raise AdbError(
+                "input_text cannot type control characters "
+                f"(newline, tab, U+{ord(ch):04X}, ...): the Android "
+                "`input text` command has no encoding for them"
+            )
+
+
+def _encode_input_segment(text: str) -> str:
+    """Encode one segment for a single `input text` invocation.
+
+    The encoding follows the AOSP ``Input.java`` ``sendText`` algorithm
+    exactly: it rewrites *only* the two-character sequence ``%s`` into a
+    space. A ``%`` followed by anything else (including another ``%`` or
+    the end of the string) is passed through unchanged — ``%%`` is NOT
+    an escape, so percent signs are never doubled here. Spaces therefore
+    become ``%s`` and every other character is sent literally, with
+    device-shell metacharacters backslash-escaped because the device
+    shell re-parses the argument before ``input`` sees it.
     """
-    if "\n" in text or "\r" in text:
-        raise AdbError("input_text does not accept newlines")
     out: list[str] = []
     for ch in text:
-        if ch == "%":
-            out.append("%%")
-        elif ch == " ":
+        if ch == " ":
             out.append("%s")
         elif ch in _SHELL_SPECIALS:
             out.append("\\" + ch)
         else:
             out.append(ch)
     return "".join(out)
+
+
+def escape_input_text(text: str) -> str:
+    """Escape text for a single `adb shell input text` call.
+
+    Kept for callers that build one invocation themselves. Note the one
+    case a single call cannot express: a literal ``%s`` in the text,
+    which AOSP always decodes as a space. :func:`input_text_arguments`
+    (used by :meth:`AdbClient.input_text`) handles that case by
+    splitting the text into several calls.
+    """
+    _validate_input_text(text)
+    return _encode_input_segment(text)
+
+
+def input_text_arguments(text: str) -> list[str]:
+    """Plan the `input text` arguments needed to type ``text`` literally.
+
+    Usually this is a single argument. The exception is a literal ``%``
+    immediately followed by a literal ``s``: inside one invocation AOSP
+    would decode that pair as a space, so the current call is ended
+    right after the ``%`` and the ``s`` starts a fresh call, where it is
+    typed as an ordinary letter. Concatenating what each call types
+    reproduces ``text`` exactly.
+    """
+    _validate_input_text(text)
+    segments: list[str] = []
+    current: list[str] = []
+    previous = ""
+    for ch in text:
+        if ch == "s" and previous == "%":
+            segments.append("".join(current))
+            current = []
+        current.append(ch)
+        previous = ch
+    segments.append("".join(current))
+    return [_encode_input_segment(segment) for segment in segments]
