@@ -1,6 +1,16 @@
+import re
+import threading
+
 import pytest
 
-from android_mcp.adb import AdbClient, AdbError, escape_input_text, parse_devices
+from android_mcp.adb import (
+    MAX_OUTPUT_BYTES,
+    AdbClient,
+    AdbError,
+    escape_input_text,
+    input_text_arguments,
+    parse_devices,
+)
 
 SAMPLE = """List of devices attached
 emulator-5554\tdevice product:sdk_gphone model:Pixel_8 device:emu64a transport_id:1
@@ -124,8 +134,193 @@ def test_invalid_package_name(client):
 
 def test_escape_input_text():
     assert escape_input_text("hello world") == "hello%sworld"
-    assert escape_input_text("100%") == "100%%"
+    # AOSP does NOT treat %% as an escape: percents are never doubled.
+    assert escape_input_text("100%") == "100%"
+    assert escape_input_text("%%") == "%%"
+    assert escape_input_text("https://example.com/a%20b") == "https://example.com/a%20b"
     assert escape_input_text("a&b") == "a\\&b"
     assert escape_input_text('say "hi"') == 'say%s\\"hi\\"'
     with pytest.raises(AdbError):
         escape_input_text("line1\nline2")
+    with pytest.raises(AdbError):
+        escape_input_text("tab\there")
+
+
+def _aosp_send_text_decode(argument: str) -> str:
+    """Faithful port of AOSP Input.java `sendText` percent handling.
+
+    The device shell strips backslash escapes before `input` runs, so
+    undo those first; then apply the exact AOSP loop: only the pair
+    `%s` is rewritten (to a space); every other `%` survives as-is.
+    """
+    argument = re.sub(r"\\(.)", r"\1", argument)
+    buff = list(argument)
+    escape = False
+    i = 0
+    while i < len(buff):
+        if escape:
+            escape = False
+            if buff[i] == "s":
+                buff[i] = " "
+                del buff[i - 1]
+                i -= 1
+        if i < len(buff) and buff[i] == "%":
+            escape = True
+        i += 1
+    return "".join(buff)
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "100%",
+        "50%sale",
+        "hello world",
+        "https://example.com/a%20b",
+        "%%",
+        "%%%",
+        "%%%%",
+        "%s",
+        "%%s",
+        "%s%s",
+        "100% sure",
+        "50% off today",
+        "a b%c",
+        "%",
+        "s",
+        "%S",
+        "trailing %",
+        "% leading",
+        "a&b",
+        'say "hi"',
+        "back\\slash",
+        "100%% guaranteed",
+        " ",
+        "  spaced  ",
+        "mix %s and %s%",
+        "plain",
+    ],
+)
+def test_input_text_arguments_type_literally(text):
+    planned = input_text_arguments(text)
+    typed = "".join(_aosp_send_text_decode(arg) for arg in planned)
+    assert typed == text
+
+
+def test_input_text_arguments_plans():
+    assert input_text_arguments("hello world") == ["hello%sworld"]
+    assert input_text_arguments("100%") == ["100%"]
+    assert input_text_arguments("https://example.com/a%20b") == [
+        "https://example.com/a%20b"
+    ]
+    # A literal %s cannot live in one call: split between % and s.
+    assert input_text_arguments("%s") == ["%", "s"]
+    assert input_text_arguments("50%sale") == ["50%", "sale"]
+    assert input_text_arguments("%%s") == ["%%", "s"]
+
+
+def test_input_text_splits_calls_for_literal_percent_s():
+    client = AdbClient(adb_path="adb")
+    calls: list[list[str]] = []
+    client.shell = lambda serial, args, timeout=None: calls.append(args) or ""
+    client.input_text(None, "50%sale")
+    assert calls == [["input", "text", "50%"], ["input", "text", "sale"]]
+    calls.clear()
+    client.input_text(None, "hello world")
+    assert calls == [["input", "text", "hello%sworld"]]
+
+
+def test_dump_ui_xml_concurrent_calls_use_separate_files(
+    monkeypatch, fake_adb, tmp_path
+):
+    state = tmp_path / "device-fs"
+    state.mkdir()
+    monkeypatch.setenv("FAKE_ADB_STATE", str(state))
+    client = AdbClient(adb_path=fake_adb)
+    results: dict[int, str] = {}
+    errors: dict[int, Exception] = {}
+
+    def call(idx: int) -> None:
+        try:
+            results[idx] = client.dump_ui_xml()
+        except Exception as exc:  # pragma: no cover - failure path
+            errors[idx] = exc
+
+    threads = [threading.Thread(target=call, args=(i,)) for i in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    assert not errors
+    # Each call read back its own dump (the fake embeds the remote path).
+    assert results[0] != results[1]
+    assert "window_dump_" in results[0]
+    assert "window_dump_" in results[1]
+    # ... and each removed only its own file, leaving nothing behind.
+    assert list(state.iterdir()) == []
+
+
+def test_dump_ui_xml_cleanup_failure_does_not_mask_success(
+    monkeypatch, fake_adb, tmp_path
+):
+    state = tmp_path / "device-fs"
+    state.mkdir()
+    monkeypatch.setenv("FAKE_ADB_STATE", str(state))
+    monkeypatch.setenv("FAKE_ADB_RM_FAIL", "1")
+    client = AdbClient(adb_path=fake_adb)
+    xml = client.dump_ui_xml()
+    assert xml.startswith("<?xml")
+
+
+def test_dump_ui_xml_pull_failure_reports_and_cleans_up(
+    monkeypatch, fake_adb, tmp_path
+):
+    state = tmp_path / "device-fs"
+    state.mkdir()
+    monkeypatch.setenv("FAKE_ADB_STATE", str(state))
+    monkeypatch.setenv("FAKE_ADB_CAT_FAIL", "1")
+    client = AdbClient(adb_path=fake_adb)
+    with pytest.raises(AdbError, match="No such file"):
+        client.dump_ui_xml()
+    assert list(state.iterdir()) == []
+
+
+def test_run_caps_stdout_while_streaming(monkeypatch, fake_adb):
+    monkeypatch.setenv("FAKE_ADB_MODE", "spam")
+    client = AdbClient(adb_path=fake_adb)
+    proc = client._run(["shell", "getprop"])
+    assert len(proc.stdout) == MAX_OUTPUT_BYTES
+    assert proc.stdout_truncated
+    assert not proc.stderr_truncated
+
+
+def test_run_flooded_stderr_is_capped_without_deadlock(monkeypatch, fake_adb):
+    monkeypatch.setenv("FAKE_ADB_MODE", "spamerr")
+    client = AdbClient(adb_path=fake_adb)
+    # Completing at all proves the two pipes are drained concurrently.
+    proc = client._run(["shell", "getprop"])
+    assert len(proc.stderr) == MAX_OUTPUT_BYTES
+    assert proc.stderr_truncated
+    assert proc.stdout == b"some stdout\n"
+
+
+def test_screenshot_truncated_png_rejected(monkeypatch, fake_adb):
+    monkeypatch.setenv("FAKE_ADB_MODE", "truncpng")
+    client = AdbClient(adb_path=fake_adb)
+    with pytest.raises(AdbError, match="incomplete PNG"):
+        client.screenshot_png()
+
+
+def test_screenshot_missing_iend_rejected(monkeypatch, fake_adb):
+    monkeypatch.setenv("FAKE_ADB_MODE", "noiend")
+    client = AdbClient(adb_path=fake_adb)
+    with pytest.raises(AdbError, match="incomplete PNG"):
+        client.screenshot_png()
+
+
+def test_screenshot_oversized_capture_rejected(monkeypatch, fake_adb):
+    monkeypatch.setenv("FAKE_ADB_MODE", "bigpng")
+    monkeypatch.setattr("android_mcp.adb.MAX_SCREENSHOT_BYTES", 1024)
+    client = AdbClient(adb_path=fake_adb)
+    with pytest.raises(AdbError, match="more than 1024 bytes"):
+        client.screenshot_png()
