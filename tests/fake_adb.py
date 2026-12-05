@@ -1,0 +1,152 @@
+#!/usr/bin/env python3
+"""A fake `adb` executable used by the test suite.
+
+Behaviour is controlled with the FAKE_ADB_MODE environment variable:
+
+* (unset)  one authorised device + one unauthorised device
+* multi    two authorised devices
+* empty    no devices at all
+* sleep    every command sleeps (for timeout tests)
+* fail     device commands exit 1 with an error on stderr
+"""
+
+import base64
+import os
+import sys
+import time
+
+PNG_1X1 = base64.b64decode(
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+)
+
+UI_XML = """<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<hierarchy rotation="0">
+  <node index="0" text="" resource-id="" class="android.widget.FrameLayout" package="com.example.app" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[0,0][1080,2400]">
+    <node index="0" text="Hello" resource-id="com.example.app:id/title" class="android.widget.TextView" package="com.example.app" content-desc="" checkable="false" checked="false" clickable="false" enabled="true" focusable="false" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[40,100][1040,220]" />
+    <node index="1" text="OK" resource-id="com.example.app:id/ok" class="android.widget.Button" package="com.example.app" content-desc="Confirm button" checkable="false" checked="false" clickable="true" enabled="true" focusable="true" focused="false" scrollable="false" long-clickable="false" password="false" selected="false" bounds="[40,300][1040,420]" />
+  </node>
+</hierarchy>
+"""
+
+GETPROP_ALL = """[ro.product.model]: [Pixel 8]
+[ro.product.manufacturer]: [Google]
+[ro.product.brand]: [google]
+[ro.product.device]: [husky]
+[ro.build.version.release]: [14]
+[ro.build.version.sdk]: [34]
+[ro.build.id]: [UP1A.231005.007]
+"""
+
+PROPS = {
+    "ro.product.model": "Pixel 8",
+    "ro.product.manufacturer": "Google",
+}
+
+BATTERY = """Current Battery Service state:
+  AC powered: false
+  level: 87
+  scale: 100
+  status: 3
+  temperature: 251
+"""
+
+PACKAGES = ["com.android.settings", "com.android.chrome", "com.example.app"]
+THIRD_PARTY = ["com.example.app"]
+
+
+def devices_output(mode: str) -> str:
+    header = "List of devices attached\n"
+    if mode == "empty":
+        return header
+    if mode == "multi":
+        return header + (
+            "emulator-5554\tdevice product:sdk_gphone model:Pixel_8 device:emu64a transport_id:1\n"
+            "R5CR30ABCDE\tdevice product:husky model:Pixel_8_Pro device:husky transport_id:2\n"
+        )
+    return header + (
+        "emulator-5554\tdevice product:sdk_gphone model:Pixel_8 device:emu64a transport_id:1\n"
+        "R5CR30ABCDE\tunauthorized transport_id:2\n"
+    )
+
+
+def main(argv: list[str]) -> int:
+    mode = os.environ.get("FAKE_ADB_MODE", "")
+    if mode == "sleep":
+        time.sleep(30)
+        return 0
+
+    args = list(argv)
+    # strip a leading "-s SERIAL"
+    if args[:1] == ["-s"]:
+        args = args[2:]
+
+    if args[:1] == ["devices"]:
+        sys.stdout.write(devices_output(mode))
+        return 0
+
+    if mode == "fail":
+        sys.stderr.write("error: device not found\n")
+        return 1
+
+    if args[:1] == ["exec-out"]:
+        rest = args[1:]
+        if rest[:1] == ["screencap"]:
+            sys.stdout.buffer.write(PNG_1X1)
+            return 0
+        if rest[:1] == ["cat"]:
+            sys.stdout.write(UI_XML)
+            return 0
+        return 0
+
+    if args[:1] == ["logcat"]:
+        n = 200
+        if "-t" in args:
+            n = int(args[args.index("-t") + 1])
+        for i in range(n):
+            print(f"01-01 00:00:00.000  1000  1000 D FakeTag: log line {i}")
+        return 0
+
+    if args[:1] == ["install"]:
+        print("Success")
+        return 0
+
+    if args[:1] == ["uninstall"]:
+        print("Success")
+        return 0
+
+    if args[:1] == ["shell"]:
+        rest = args[1:]
+        if rest[:1] == ["getprop"]:
+            if len(rest) == 1:
+                sys.stdout.write(GETPROP_ALL)
+            else:
+                print(PROPS.get(rest[1], ""))
+            return 0
+        if rest[:2] == ["dumpsys", "battery"]:
+            sys.stdout.write(BATTERY)
+            return 0
+        if rest[:3] == ["pm", "list", "packages"]:
+            pkgs = THIRD_PARTY if "-3" in rest else PACKAGES
+            for p in pkgs:
+                print(f"package:{p}")
+            return 0
+        if rest[:2] == ["uiautomator", "dump"]:
+            print(f"UI hierchary dumped to: {rest[2]}")
+            return 0
+        if rest[:1] in (["input"], ["monkey"], ["rm"]):
+            return 0
+        if rest[:1] == ["df"]:
+            print("Filesystem       1K-blocks     Used Available Use% Mounted on")
+            print("/dev/block/dm-10  1000000   500000    500000  50% /")
+            return 0
+        if rest[:1] == ["ps"]:
+            print("USER           PID  PPID     VSZ    RSS WCHAN            ADDR S NAME")
+            print("root             1     0   10000    500 0                  0 S init")
+            return 0
+        return 0
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
