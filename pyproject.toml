@@ -9,9 +9,25 @@ description = "MCP server that lets an AI client operate Android devices over AD
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Software Development :: Testing",
+    "Topic :: Utilities",
+]
 dependencies = [
     "mcp>=1.2,<2",
 ]
+
+[project.urls]
+Homepage = "https://github.com/Draklyfg/android-mcp"
+Repository = "https://github.com/Draklyfg/android-mcp"
+Issues = "https://github.com/Draklyfg/android-mcp/issues"
 
 [project.optional-dependencies]
 dev = [
