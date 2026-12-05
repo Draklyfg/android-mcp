@@ -6,6 +6,43 @@ All notable changes to this project are documented here. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
 project follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.1] - 2026-12-05
+
+### Fixed
+
+- `input_text` now types percent signs correctly. Verified against the
+  AOSP `Input.java` `sendText` source: it rewrites *only* the exact
+  sequence `%s` into a space; a `%` followed by anything else (or at
+  the end of the string) passes through unchanged, and `%%` is **not**
+  an escape. The old encoder doubled every `%`, so `100%` was typed as
+  `100%%`, `50%sale` came out as `50% ale`, and a URL such as
+  `https://example.com/a%20b` gained a spurious percent. Percent signs
+  are now sent as-is, spaces still go through `%s`, and a literal `%s`
+  in the user's text is split across two `input text` calls (between
+  the `%` and the `s`) so it is typed literally instead of becoming a
+  space. Control characters (newlines, tabs, ...) are now rejected
+  with an explanation, since `input text` has no encoding for them.
+- `dump_ui_tree` race: every call shared the remote file
+  `/sdcard/window_dump.xml`, so concurrent dumps could overwrite or
+  delete each other's output (the first caller could get an empty or
+  foreign hierarchy). Each call now uses a unique remote filename
+  (pid + counter + random token), removes only its own file, and a
+  cleanup failure can no longer mask the dump result.
+- The output cap is now enforced while output streams in, not after
+  the fact. Both pipes are drained concurrently under a hard byte
+  limit and the process is stopped as soon as a stream exceeds it;
+  previously the whole output was buffered first, so a runaway
+  command could consume unbounded memory before the 4 MiB cap was
+  applied (a one-second stdout flood grew the server process to
+  roughly 1 GB). Normal outputs are byte-for-byte unchanged, and
+  timeouts behave as before.
+- `screenshot` now validates that the capture is a complete PNG: the
+  full PNG signature and the final IEND chunk are both required, so a
+  truncated capture is reported as an error instead of being returned
+  as an image. Screenshots get their own larger capture limit
+  (32 MiB), and binary `exec-out` output in general now raises when it
+  exceeds its limit instead of silently returning partial data.
+
 ## [0.1.0] - 2026-12-05
 
 Initial release.
