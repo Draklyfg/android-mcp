@@ -1,0 +1,1 @@
+{"mcpServers":{"android":{"args":[],"command":"android-mcp","env":{"ADB_PATH":"/path/to/platform-tools/adb"}}}}
