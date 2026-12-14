@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from mcp.server.fastmcp import FastMCP, Image
 
-from .adb import AdbClient, AdbError
+from .adb import MAX_KEYCODE, AdbClient, AdbError, shorten_for_message
 from .readonly import validate_readonly_command
 from .uitree import parse_ui_tree
 
@@ -119,12 +119,16 @@ def swipe(
     duration_ms: int = 300,
     serial: str | None = None,
 ) -> str:
-    """Swipe from (x1, y1) to (x2, y2) over duration_ms milliseconds."""
+    """Swipe from (x1, y1) to (x2, y2) over duration_ms milliseconds.
+    A negative duration is treated as 0."""
+    # Report the duration actually sent to the device: the client
+    # clamps negatives to 0, and the receipt must not claim otherwise.
+    effective_duration = max(0, duration_ms)
     try:
-        get_client().swipe(serial, x1, y1, x2, y2, duration_ms)
+        get_client().swipe(serial, x1, y1, x2, y2, effective_duration)
     except AdbError as exc:
         raise _fail(exc) from None
-    return f"swiped ({x1}, {y1}) -> ({x2}, {y2}) in {duration_ms}ms"
+    return f"swiped ({x1}, {y1}) -> ({x2}, {y2}) in {effective_duration}ms"
 
 
 @mcp.tool()
@@ -134,11 +138,21 @@ def press_key(key: str, serial: str | None = None) -> str:
     name = key.strip().upper()
     if name in KEYCODES:
         code = KEYCODES[name]
-    elif name.isdigit():
+    elif name.isascii() and name.isdigit() and len(name) <= len(str(MAX_KEYCODE)):
+        # ASCII digits only, and short enough to be a plausible
+        # keycode: str.isdigit() alone also accepts characters like
+        # "²" that int() then rejects, and an unbounded digit string
+        # would hit int()'s conversion limit — both must surface as
+        # this readable error, not a traceback.
         code = int(name)
+        if code > MAX_KEYCODE:
+            raise RuntimeError(
+                f"keycode out of range (0-{MAX_KEYCODE}): {code}"
+            )
     else:
         raise RuntimeError(
-            f"unknown key {key!r}; use a name like HOME/BACK/ENTER or a numeric keycode"
+            f"unknown key {shorten_for_message(key, 80)!r}; "
+            "use a name like HOME/BACK/ENTER or a numeric keycode"
         )
     try:
         get_client().press_key(serial, code)
@@ -150,8 +164,9 @@ def press_key(key: str, serial: str | None = None) -> str:
 @mcp.tool()
 def input_text(text: str, serial: str | None = None) -> str:
     """Type text into the focused field, exactly as given (including
-    percent signs). Control characters such as newlines and tabs are
-    not supported by the Android `input text` command."""
+    percent signs). Empty text is a no-op. Control characters such as
+    newlines and tabs are not supported by the Android `input text`
+    command."""
     try:
         get_client().input_text(serial, text)
     except AdbError as exc:
@@ -209,8 +224,10 @@ def logcat(lines: int = 200, filter_text: str | None = None, serial: str | None 
 @mcp.tool()
 def shell_readonly(command: str, serial: str | None = None) -> str:
     """Run one read-only device command from a small allowlist:
-    `getprop [name]`, `dumpsys battery`, `df [path]`, `ps [-A|-e]`.
-    Anything else is rejected before it reaches the device.
+    `getprop [name]`, `dumpsys battery`, `df [path]`,
+    `ps [-A|-e|-ef|-a]`. Commands longer than 512 characters, and
+    anything else not on the allowlist, are rejected before they
+    reach the device.
     """
     try:
         tokens = validate_readonly_command(command)
