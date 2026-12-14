@@ -17,6 +17,17 @@ Behaviour is controlled with the FAKE_ADB_MODE environment variable:
            small valid stdout payload, and exits 0
 * spamboth shell commands flood stdout and stderr with 8 MiB each
            and exit 0
+* overflowhang shell commands write 2048 bytes, flush, then hang
+           without closing stdout (cap must trip on the bytes already
+           received, not wait for more)
+* grandchild shell commands spawn a child that inherits stdout/stderr
+           and sleeps, while the fake itself exits at once (the pipes
+           stay open after the process is gone)
+* sleepgrandchild like grandchild, but the fake also sleeps (timeout
+           must kill the whole process group, child included)
+
+For the grandchild modes, FAKE_ADB_CHILD_PID names a file the spawned
+child's pid is written to, so tests can check it did not survive.
 
 Setting FAKE_ADB_STATE to a directory makes `uiautomator dump`,
 `cat` and `rm` operate on a tiny fake device filesystem rooted there
@@ -27,6 +38,7 @@ FAKE_ADB_CAT_FAIL=1 makes `cat` fail.
 
 import base64
 import os
+import subprocess
 import sys
 import threading
 import time
@@ -94,6 +106,18 @@ def flood(stream, total: int, fill: bytes) -> threading.Thread:
     thread = threading.Thread(target=write, daemon=True)
     thread.start()
     return thread
+
+
+def spawn_pipe_holding_child() -> None:
+    """Spawn a sleeping child that inherits this process's stdout and
+    stderr, so the pipes stay open after this process exits."""
+    child = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"]
+    )
+    pid_file = os.environ.get("FAKE_ADB_CHILD_PID")
+    if pid_file:
+        with open(pid_file, "w", encoding="utf-8") as fh:
+            fh.write(str(child.pid))
 
 
 def devices_output(mode: str) -> str:
@@ -190,6 +214,20 @@ def main(argv: list[str]) -> int:
 
     if args[:1] == ["shell"]:
         rest = args[1:]
+        if mode == "overflowhang":
+            sys.stdout.buffer.write(b"x" * 2048)
+            sys.stdout.buffer.flush()
+            time.sleep(30)
+            return 0
+        if mode == "grandchild":
+            sys.stdout.write("partial output\n")
+            sys.stdout.flush()
+            spawn_pipe_holding_child()
+            return 0
+        if mode == "sleepgrandchild":
+            spawn_pipe_holding_child()
+            time.sleep(30)
+            return 0
         if mode == "spam":
             flood(sys.stdout, 8 * 1024 * 1024, b"x").join()
             return 0
