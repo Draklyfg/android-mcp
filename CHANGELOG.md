@@ -6,6 +6,51 @@ All notable changes to this project are documented here. The format is
 based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the
 project follows [Semantic Versioning](https://semver.org/).
 
+## [0.1.2] - 2026-12-14
+
+### Fixed
+
+- The adb subprocess no longer inherits the server's stdin (the MCP
+  transport), so adb or a descendant can never consume protocol
+  messages. It also runs in its own session: a timeout or an
+  output-cap stop now kills the whole process group instead of only
+  the direct child (on platforms without process groups it falls back
+  to killing the child). If adb exits but a descendant keeps the
+  output pipes open, that is now an error after a short grace period
+  instead of silently returning possibly partial output. The cap
+  readers use single raw reads rather than buffered ones, so output
+  that passes the cap and then hangs is detected immediately instead
+  of waiting for a full 64 KiB buffer.
+- `input_text` now also escapes the glob, comment, tilde and brace
+  characters (`* ? [ ] # ~ { }`) that the device shell would otherwise
+  expand or comment out, so the text is typed exactly as given. Empty
+  text is a successful no-op and no empty argument is sent to the
+  device. Lone surrogate characters are rejected with a readable
+  message instead of an encoding traceback.
+- `press_key` validates numeric keycodes strictly: ASCII digits only
+  and within 0–10000, at both the tool and client layers. Inputs such
+  as `²` (which `str.isdigit()` accepts but `int()` rejects) or a
+  thousands-of-digits string now produce a readable error. Failures to
+  start adb at all — permission errors, an over-long argument list,
+  unencodable argument characters — are likewise reported as plain
+  errors instead of raw tracebacks.
+- `shell_readonly` rejects commands longer than 512 characters before
+  parsing them; every legitimate allowlisted command is far shorter,
+  and the cap keeps the parser away from adversarial input. The
+  documented `ps` flags now match the allowlist that was already in
+  effect (`ps [-A|-e|-ef|-a]`; all four are read-only listings). A
+  negative `swipe` duration is still clamped to 0, and the receipt now
+  reports the clamped value instead of the requested one.
+- `list_devices` parsing skips adb daemon chatter lines (`* daemon
+  not running...`) instead of reporting them as devices, and handles
+  the two-word `no permissions` state correctly, including its
+  explanatory text.
+- Error messages are bounded: long stderr is elided in the middle
+  with the omission stated, echoed arguments are shortened, and the
+  text passed to `input_text` is never echoed back in a failure
+  message. Package-name and read-only token validation no longer
+  accepts a trailing newline.
+
 ## [0.1.1] - 2026-12-05
 
 ### Fixed
