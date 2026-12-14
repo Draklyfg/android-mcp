@@ -72,7 +72,7 @@ client that launches servers as subprocesses):
 | `install_apk` | Install a local APK (`adb install -r`). |
 | `uninstall_package` | Uninstall by package name. |
 | `logcat` | Last N log lines (1–1000), with optional substring filter. |
-| `shell_readonly` | One read-only command from a strict allowlist: `getprop [name]`, `dumpsys battery`, `df [path]`, `ps [-A\|-e]`. Everything else is rejected before it reaches the device. |
+| `shell_readonly` | One read-only command from a strict allowlist: `getprop [name]`, `dumpsys battery`, `df [path]`, `ps [-A\|-e\|-ef\|-a]`. Commands longer than 512 characters, and everything else not on the allowlist, are rejected before they reach the device. |
 
 Most tools accept an optional `serial`. When exactly one usable device is
 attached it is selected automatically; with several, the serial is required
