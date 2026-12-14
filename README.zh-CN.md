@@ -64,7 +64,7 @@ python -m android_mcp  # 等价写法
 | `install_apk` | 安装本地 APK（`adb install -r`）。 |
 | `uninstall_package` | 按包名卸载应用。 |
 | `logcat` | 最近 N 行日志（1–1000），可按子字符串过滤。 |
-| `shell_readonly` | 从严格白名单里执行一条只读命令：`getprop [name]`、`dumpsys battery`、`df [path]`、`ps [-A\|-e]`。其余一切在到达设备之前就会被拒绝。 |
+| `shell_readonly` | 从严格白名单里执行一条只读命令：`getprop [name]`、`dumpsys battery`、`df [path]`、`ps [-A\|-e\|-ef\|-a]`。超过 512 个字符的命令、以及其余一切不在白名单里的命令，在到达设备之前就会被拒绝。 |
 
 大多数工具都接受可选的 `serial` 参数。只连接了一台可用设备时会自动选中；有多台时必须给出序列号，确保命令目标永远明确、不产生歧义。
 
