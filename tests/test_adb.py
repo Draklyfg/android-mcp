@@ -1,6 +1,9 @@
+import io
 import os
 import re
+import subprocess
 import threading
+import time
 
 import pytest
 
@@ -8,10 +11,14 @@ from android_mcp.adb import (
     MAX_OUTPUT_BYTES,
     AdbClient,
     AdbError,
+    _describe_args,
+    _kill_process_tree,
     _overflowed_streams,
+    _stderr_snippet,
     escape_input_text,
     input_text_arguments,
     parse_devices,
+    validate_package_name,
 )
 
 SAMPLE = """List of devices attached
@@ -414,3 +421,269 @@ def test_over_cap_kill_leaves_no_child_process(monkeypatch, fake_adb):
     with pytest.raises(AdbError, match="on stdout"):
         client.shell(None, ["getprop"])
     assert _fake_adb_processes(fake_adb) == []
+
+
+# -- regression tests: process handling, validation, error messages ------
+
+
+def test_run_does_not_inherit_stdin_and_starts_new_session(monkeypatch):
+    captured = {}
+
+    class FakeProc:
+        pid = 424242
+        stdout = io.BytesIO(b"out")
+        stderr = io.BytesIO(b"")
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):  # pragma: no cover - should not be needed
+            pass
+
+    def fake_popen(cmd, **kwargs):
+        captured.update(kwargs)
+        return FakeProc()
+
+    monkeypatch.setattr("android_mcp.adb.subprocess.Popen", fake_popen)
+    client = AdbClient(adb_path="adb")
+    proc = client._run(["devices"])
+    assert proc.stdout == b"out"
+    # stdin must not be the server's MCP transport, and the child gets
+    # its own session so the whole tree can be killed on timeout/cap.
+    assert captured["stdin"] is subprocess.DEVNULL
+    assert captured["start_new_session"] is True
+
+
+@pytest.mark.parametrize("ch", list("*?[]#~{}"))
+def test_escape_input_text_glob_comment_tilde_brace(ch):
+    # The device shell would expand or comment these out; they must be
+    # backslash-escaped so the text is typed literally.
+    assert escape_input_text(f"a{ch}b") == f"a\\{ch}b"
+
+
+def test_input_text_glob_and_friends_type_literally():
+    text = "*.txt ? [abc] #tag ~/x {a,b} $HOME `id`"
+    planned = input_text_arguments(text)
+    typed = "".join(_aosp_send_text_decode(arg) for arg in planned)
+    assert typed == text
+
+
+def test_input_text_empty_is_noop():
+    assert input_text_arguments("") == []
+    assert escape_input_text("") == ""
+    client = AdbClient(adb_path="adb")
+    calls: list[list[str]] = []
+    client.shell = lambda serial, args, timeout=None: calls.append(args) or ""
+    client.input_text(None, "")
+    assert calls == []  # no empty argument is ever sent to the device
+
+
+@pytest.mark.parametrize("text", ["\ud800", "ok\udcffno"])
+def test_input_text_lone_surrogate_rejected(text):
+    with pytest.raises(AdbError, match="surrogate"):
+        input_text_arguments(text)
+    with pytest.raises(AdbError, match="surrogate"):
+        escape_input_text(text)
+
+
+def test_overflow_detected_without_waiting_for_more_output(
+    monkeypatch, fake_adb
+):
+    # The fake writes past the cap, flushes, then hangs with stdout
+    # still open. A buffered read would wait for 64 KiB or EOF and
+    # only the timeout would fire; the cap must trip on the bytes
+    # already received and stop the process promptly.
+    monkeypatch.setenv("FAKE_ADB_MODE", "overflowhang")
+    client = AdbClient(adb_path=fake_adb, timeout=30)
+    started = time.monotonic()
+    proc = client._run(["shell", "getprop"], max_output_bytes=1024)
+    assert time.monotonic() - started < 10
+    assert proc.stdout_truncated
+    assert len(proc.stdout) == 1024
+
+
+def _wait_until_pid_dead(pid: int, timeout: float = 5.0) -> bool:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        except PermissionError:
+            return False
+        time.sleep(0.05)
+    return False
+
+
+def test_grandchild_holding_pipes_is_error_not_partial(monkeypatch, fake_adb, tmp_path):
+    # adb exits but a descendant keeps stdout/stderr open: after the
+    # grace period this must raise instead of returning partial data,
+    # and the descendant must be killed with the process group.
+    monkeypatch.setenv("FAKE_ADB_MODE", "grandchild")
+    pid_file = tmp_path / "child.pid"
+    monkeypatch.setenv("FAKE_ADB_CHILD_PID", str(pid_file))
+    monkeypatch.setattr("android_mcp.adb._READER_GRACE_SECONDS", 0.5)
+    client = AdbClient(adb_path=fake_adb)
+    started = time.monotonic()
+    with pytest.raises(AdbError, match="pipes stayed open"):
+        client.shell(None, ["getprop"])
+    assert time.monotonic() - started < 10
+    child_pid = int(pid_file.read_text())
+    assert _wait_until_pid_dead(child_pid)
+
+
+def test_timeout_kills_whole_process_group(monkeypatch, fake_adb, tmp_path):
+    monkeypatch.setenv("FAKE_ADB_MODE", "sleepgrandchild")
+    pid_file = tmp_path / "child.pid"
+    monkeypatch.setenv("FAKE_ADB_CHILD_PID", str(pid_file))
+    client = AdbClient(adb_path=fake_adb, timeout=30)
+    with pytest.raises(AdbError, match="timed out"):
+        client._run(["shell", "getprop"], timeout=0.5)
+    child_pid = int(pid_file.read_text())
+    assert _wait_until_pid_dead(child_pid)
+
+
+def test_kill_process_tree_falls_back_without_killpg(monkeypatch):
+    # Windows has no os.killpg: killing must fall back to proc.kill()
+    # instead of crashing.
+    if hasattr(os, "killpg"):
+        monkeypatch.delattr(os, "killpg")
+
+    class FakeProc:
+        pid = 424242
+        killed = False
+
+        def kill(self):
+            self.killed = True
+
+    proc = FakeProc()
+    _kill_process_tree(proc)
+    assert proc.killed
+
+
+def test_kill_process_tree_falls_back_when_group_gone(monkeypatch):
+    def raising_killpg(pid, sig):
+        raise ProcessLookupError
+
+    monkeypatch.setattr(os, "killpg", raising_killpg, raising=False)
+
+    class FakeProc:
+        pid = 424242
+        killed = False
+
+        def kill(self):
+            self.killed = True
+
+    proc = FakeProc()
+    _kill_process_tree(proc)
+    assert proc.killed
+
+
+@pytest.mark.parametrize(
+    "exc",
+    [
+        PermissionError(13, "Permission denied"),
+        OSError(7, "Argument list too long"),
+        OSError(24, "Too many open files"),
+    ],
+)
+def test_popen_oserror_becomes_adb_error(monkeypatch, exc):
+    def raising_popen(cmd, **kwargs):
+        raise exc
+
+    monkeypatch.setattr("android_mcp.adb.subprocess.Popen", raising_popen)
+    client = AdbClient(adb_path="/some/adb")
+    with pytest.raises(AdbError, match="could not start adb"):
+        client.devices()
+
+
+def test_unencodable_argument_becomes_adb_error(fake_adb):
+    client = AdbClient(adb_path=fake_adb)
+    with pytest.raises(AdbError, match="could not start adb"):
+        client._run(["shell", "echo", "\ud800"])
+
+
+def test_press_key_client_range_validation():
+    client = AdbClient(adb_path="adb")
+    calls: list[list[str]] = []
+    client.shell = lambda serial, args, timeout=None: calls.append(args) or ""
+    client.press_key(None, 66)
+    assert calls == [["input", "keyevent", "66"]]
+    for bad in (-1, 10001, 10**5000):
+        with pytest.raises(AdbError, match="out of range"):
+            client.press_key(None, bad)
+    assert len(calls) == 1  # nothing invalid reached the device
+
+
+def test_package_name_trailing_newline_rejected():
+    validate_package_name("com.example.app")
+    with pytest.raises(AdbError, match="invalid package"):
+        validate_package_name("com.example.app\n")
+
+
+def test_parse_devices_daemon_lines_and_no_permissions():
+    output = (
+        "* daemon not running; starting now at tcp:5037\n"
+        "* daemon started successfully\n"
+        "List of devices attached\n"
+        "????????????\tno permissions (user in plugdev group; are your "
+        "udev rules wrong?); see "
+        "[http://developer.android.com/tools/device.html]\n"
+        "R5CR30ABCDE\tno permissions transport_id:2\n"
+        "emulator-5554\tdevice product:sdk_gphone model:Pixel_8 "
+        "device:emu64a transport_id:1\n"
+    )
+    devices = parse_devices(output)
+    assert [d.serial for d in devices] == [
+        "????????????",
+        "R5CR30ABCDE",
+        "emulator-5554",
+    ]
+    assert devices[0].state == "no permissions"
+    assert not devices[0].usable
+    assert devices[0].extra == {}  # the explanation is not attributes
+    assert devices[1].state == "no permissions"
+    assert devices[1].transport_id == "2"
+    assert devices[2].state == "device"
+    assert devices[2].model == "Pixel_8"
+
+
+def test_describe_args_redacts_typed_text_and_bounds_length():
+    secret = "s3cr3t-" + "x" * 500
+    described = _describe_args(
+        ["-s", "emulator-5554", "shell", "input", "text", secret]
+    )
+    assert secret not in described
+    assert "characters of typed text" in described
+    long_arg = _describe_args(["shell", "echo", "y" * 5000])
+    assert len(long_arg) < 260
+    assert "characters omitted" in long_arg
+
+
+def test_stderr_snippet_is_bounded():
+    snippet = _stderr_snippet(b"a" * 1000 + b"MIDDLE" + b"b" * 1000)
+    assert len(snippet) < 600
+    assert "stderr truncated" in snippet
+    assert snippet.startswith("a")
+    assert snippet.endswith("b")
+    assert "MIDDLE" not in snippet
+    assert _stderr_snippet(b"short error\n") == "short error"
+
+
+def test_input_text_failure_does_not_echo_text(monkeypatch, fake_adb):
+    monkeypatch.setenv("FAKE_ADB_MODE", "fail")
+    client = AdbClient(adb_path=fake_adb)
+    secret = "my-password-" + "z" * 300
+    with pytest.raises(AdbError) as excinfo:
+        client.input_text(None, secret)
+    assert secret not in str(excinfo.value)
+    assert "characters of typed text" in str(excinfo.value)
+
+
+def test_input_text_timeout_does_not_echo_text(monkeypatch, fake_adb):
+    monkeypatch.setenv("FAKE_ADB_MODE", "sleep")
+    client = AdbClient(adb_path=fake_adb)
+    secret = "my-password-" + "z" * 300
+    with pytest.raises(AdbError, match="timed out") as excinfo:
+        client._run(["shell", "input", "text", secret], timeout=0.3)
+    assert secret not in str(excinfo.value)
